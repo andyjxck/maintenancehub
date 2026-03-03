@@ -1,0 +1,38 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+
+    // ─── Helper functions ───────────────────────────────────────────────────────
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isAdmin() {
+      return isSignedIn() && request.auth.token.role == 'admin';
+    }
+
+    function isClientOf(clientId) {
+      return isSignedIn() && request.auth.token.clientId == clientId;
+    }
+
+    // ─── Client-isolated file uploads ────────────────────────────────────────
+    // Files stored under clients/{clientId}/**
+    // Only that client and admin can read/write
+
+    match /clients/{clientId}/{allPaths=**} {
+      allow read: if isAdmin() || isClientOf(clientId);
+      allow write: if isAdmin() || (isClientOf(clientId) && request.resource.size < 10 * 1024 * 1024);
+    }
+
+    // ─── Admin-only assets ───────────────────────────────────────────────────
+    match /admin/{allPaths=**} {
+      allow read, write: if isAdmin();
+    }
+
+    // Deny all else
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}

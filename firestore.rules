@@ -1,0 +1,130 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ─── Helper functions ───────────────────────────────────────────────────────
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isAdmin() {
+      return isSignedIn() &&
+        get(/databases/$(database)/documents/md_users/$(request.auth.uid)).data.role == 'admin';
+    }
+
+    function isClient() {
+      return isSignedIn() &&
+        get(/databases/$(database)/documents/md_users/$(request.auth.uid)).data.role == 'client';
+    }
+
+    function clientId() {
+      return get(/databases/$(database)/documents/md_users/$(request.auth.uid)).data.clientId;
+    }
+
+    function ownsClient(cid) {
+      return isClient() && clientId() == cid;
+    }
+
+    // ─── md_users ───────────────────────────────────────────────────────────────
+    // Users can read their own profile. Admin can read/write all.
+
+    match /md_users/{uid} {
+      allow read: if isSignedIn();
+      allow write: if isAdmin();
+    }
+
+    // ─── md_clients ─────────────────────────────────────────────────────────────
+    // Admin: full access. Client: read their own record + update credit fields on own record.
+
+    match /md_clients/{clientId} {
+      allow read: if isAdmin() || ownsClient(clientId);
+      allow create, delete: if isAdmin();
+      allow update: if isAdmin() ||
+        // Client can update their own credit balance (addClientCredit called during invoice gen)
+        (ownsClient(clientId) &&
+          request.resource.data.diff(resource.data).affectedKeys()
+            .hasOnly(['creditMinutes', 'creditBalance', 'creditExpiresAt', 'updatedAt']));
+    }
+
+    // ─── md_tickets ─────────────────────────────────────────────────────────────
+    // Admin: full access. Client: read/create their own tickets only.
+    // Clients cannot change status, priority, isBillable, isWarranty — admin only fields.
+
+    match /md_tickets/{ticketId} {
+      allow read: if isAdmin() || (isClient() && resource.data.clientId == clientId());
+      allow create: if isAdmin() || (isClient() && request.resource.data.clientId == clientId());
+      allow update: if isAdmin() ||
+        (isClient() &&
+          resource.data.clientId == clientId() &&
+          !request.resource.data.diff(resource.data).affectedKeys()
+            .hasAny(['status', 'priority', 'isBillable', 'isWarranty', 'classification', 'invoiceId', 'quoteId'])) ||
+        // Client approval + invoice: awaiting_approval → resolved + invoiceId
+        (isClient() &&
+          resource.data.clientId == clientId() &&
+          resource.data.status == 'awaiting_approval' &&
+          request.resource.data.status == 'resolved' &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'invoiceId', 'updatedAt'])) ||
+        // Client rejection: awaiting_approval → in_progress
+        (isClient() &&
+          resource.data.clientId == clientId() &&
+          resource.data.status == 'awaiting_approval' &&
+          request.resource.data.status == 'in_progress' &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'updatedAt']));
+      allow delete: if isAdmin();
+    }
+
+    // ─── md_messages ────────────────────────────────────────────────────────────
+    // Admin: full access. Client: read/create on their own tickets only.
+
+    match /md_messages/{messageId} {
+      allow read: if isAdmin() || (isClient() && resource.data.clientId == clientId());
+      allow create: if isAdmin() ||
+        (isClient() &&
+          request.resource.data.clientId == clientId() &&
+          request.resource.data.authorRole == 'client');
+      allow update, delete: if isAdmin();
+    }
+
+    // ─── md_quotes ──────────────────────────────────────────────────────────────
+    // Admin: full create/update. Client: read their own + can accept/reject (status field only).
+    // maxValue can never be increased once set.
+
+    match /md_quotes/{quoteId} {
+      allow read: if isAdmin() || (isClient() && resource.data.clientId == clientId());
+      allow create: if isAdmin();
+      allow update: if isAdmin() ||
+        (isClient() &&
+          resource.data.clientId == clientId() &&
+          resource.data.status == 'pending' &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'acceptedAt', 'lockedAt']) &&
+          request.resource.data.maxValue == resource.data.maxValue);
+      allow delete: if isAdmin();
+    }
+
+    // ─── md_invoices ────────────────────────────────────────────────────────────
+    // Admin: full access. Client: read their own + create invoices for their own tickets.
+
+    match /md_invoices/{invoiceId} {
+      allow read: if isAdmin() || (isClient() && resource.data.clientId == clientId());
+      allow create: if isAdmin() || (isClient() && request.resource.data.clientId == clientId());
+      allow update, delete: if isAdmin();
+    }
+
+    // ─── md_time_logs ───────────────────────────────────────────────────────────
+    // Admin only.
+
+    match /md_time_logs/{logId} {
+      allow read, write: if isAdmin();
+    }
+
+    // ─── md_crash_logs ──────────────────────────────────────────────────────────
+    // Admin: full access. External write via API key (server-side only — do not allow client writes).
+    // Client sites must submit crash logs via a Cloud Function (not directly).
+
+    match /md_crash_logs/{logId} {
+      allow read: if isAdmin();
+      allow write: if isAdmin();
+    }
+  }
+}
